@@ -2,11 +2,12 @@
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy, DurabilityPolicy
-from sensor_msgs.msg import PointCloud, PointCloud2, PointField, ChannelFloat32
-from geometry_msgs.msg import Point32
+from sensor_msgs.msg import PointCloud, PointCloud2, PointField
+from std_msgs.msg import Header
 from nav_msgs.msg import Odometry
 import sensor_msgs_py.point_cloud2 as pc2
 import numpy as np
+from scipy.spatial.transform import Rotation
 
 class VinsPointCloudAccumulator(Node):
     def __init__(self):
@@ -19,7 +20,7 @@ class VinsPointCloudAccumulator(Node):
         self.declare_parameter('odometry_topic', '/vins_estimator/odometry')
         self.declare_parameter('output_topic', '/accumulated_pointcloud')
         self.declare_parameter('output_frame', 'world')
-        self.declare_parameter('publish_rate', 2.0)  # Hz
+        self.declare_parameter('publish_rate', 2.0)
 
         # パラメータ取得
         self.max_points = self.get_parameter('max_points').value
@@ -33,7 +34,7 @@ class VinsPointCloudAccumulator(Node):
         # データ保存
         self.accumulated_points = []
         self.voxel_map = {}
-        self.current_pos = None
+        self.current_pose = None  # 位置と姿勢の両方を保存
 
         # QoS設定
         qos_profile = QoSProfile(
@@ -43,9 +44,9 @@ class VinsPointCloudAccumulator(Node):
             durability=DurabilityPolicy.VOLATILE
         )
 
-        # Subscriber - PointCloudを使用
+        # Subscriber
         self.pc_sub = self.create_subscription(
-            PointCloud,  # PointCloud2ではなくPointCloud
+            PointCloud,
             self.pc_topic,
             self.pointcloud_callback,
             qos_profile)
@@ -56,7 +57,7 @@ class VinsPointCloudAccumulator(Node):
             self.odometry_callback,
             qos_profile)
 
-        # Publisher - PointCloud2で出力（RVizで表示しやすい）
+        # Publisher
         self.accumulated_pub = self.create_publisher(
             PointCloud2,
             self.output_topic,
@@ -68,46 +69,54 @@ class VinsPointCloudAccumulator(Node):
             self.publish_accumulated_cloud)
 
         self.get_logger().info('='*50)
-        self.get_logger().info('VINS点群累積ノード起動')
-        self.get_logger().info(f'入力点群: {self.pc_topic} (PointCloud形式)')
+        self.get_logger().info('VINS点群累積ノード起動（回転変換対応版）')
+        self.get_logger().info(f'入力点群: {self.pc_topic}')
         self.get_logger().info(f'入力オドメトリ: {self.odom_topic}')
-        self.get_logger().info(f'出力点群: {self.output_topic} (PointCloud2形式)')
+        self.get_logger().info(f'出力点群: {self.output_topic}')
         self.get_logger().info(f'最大点数: {self.max_points}')
         self.get_logger().info(f'ボクセルサイズ: {self.voxel_size}m')
-        self.get_logger().info(f'出力フレーム: {self.output_frame}')
         self.get_logger().info('='*50)
 
     def odometry_callback(self, msg):
-        """オドメトリから現在位置を取得"""
-        self.current_pos = msg.pose.pose.position
+        """オドメトリから現在の位置と姿勢を取得"""
+        self.current_pose = msg.pose.pose
+
+    def quaternion_to_rotation_matrix(self, quat):
+        """クォータニオンから回転行列を計算"""
+        # scipy.spatial.transform.Rotationを使用
+        r = Rotation.from_quat([quat.x, quat.y, quat.z, quat.w])
+        return r.as_matrix()
 
     def pointcloud_callback(self, msg):
         """PointCloud形式の点群を受信して累積"""
-        if self.current_pos is None:
+        if self.current_pose is None:
             self.get_logger().warn('オドメトリ未受信', throttle_duration_sec=5.0)
             return
 
         if len(msg.points) == 0:
             return
 
-        # 現在位置
-        pos_x = self.current_pos.x
-        pos_y = self.current_pos.y
-        pos_z = self.current_pos.z
+        # 現在の位置と姿勢
+        pos = self.current_pose.position
+        ori = self.current_pose.orientation
+
+        # クォータニオンから回転行列を取得
+        R = self.quaternion_to_rotation_matrix(ori)
+
+        # 並進ベクトル
+        t = np.array([pos.x, pos.y, pos.z])
 
         new_points = 0
 
-        # PointCloud形式から点を取得
+        # 各点を変換
         for point in msg.points:
             # ローカル座標
-            local_x = point.x
-            local_y = point.y
-            local_z = point.z
+            p_local = np.array([point.x, point.y, point.z])
 
-            # ワールド座標に変換（並進のみ）
-            world_x = local_x + pos_x
-            world_y = local_y + pos_y
-            world_z = local_z + pos_z
+            # ワールド座標に変換: p_world = R * p_local + t
+            p_world = R @ p_local + t
+
+            world_x, world_y, world_z = p_world[0], p_world[1], p_world[2]
 
             # ボクセルインデックス
             voxel_idx = self.get_voxel_index(world_x, world_y, world_z)
@@ -133,7 +142,7 @@ class VinsPointCloudAccumulator(Node):
 
         if new_points > 0:
             self.get_logger().info(
-                f'累積点数: {len(self.accumulated_points)} (+{new_points}新規, 受信{len(msg.points)}点)',
+                f'累積点数: {len(self.accumulated_points)} (+{new_points}新規)',
                 throttle_duration_sec=2.0)
 
     def get_voxel_index(self, x, y, z):
@@ -151,18 +160,20 @@ class VinsPointCloudAccumulator(Node):
         # numpy配列に変換
         points_array = np.array(self.accumulated_points, dtype=np.float32)
 
-        # PointCloud2メッセージを作成
-        header = self.get_clock().now().to_msg()
+        # Headerを作成
+        header = Header()
+        header.stamp = self.get_clock().now().to_msg()
+        header.frame_id = self.output_frame
 
+        # フィールド定義
         fields = [
             PointField(name='x', offset=0, datatype=PointField.FLOAT32, count=1),
             PointField(name='y', offset=4, datatype=PointField.FLOAT32, count=1),
             PointField(name='z', offset=8, datatype=PointField.FLOAT32, count=1),
         ]
 
-        # create_cloud関数を使用
+        # PointCloud2メッセージを作成
         pc2_msg = pc2.create_cloud(header, fields, points_array)
-        pc2_msg.header.frame_id = self.output_frame
 
         self.accumulated_pub.publish(pc2_msg)
 
